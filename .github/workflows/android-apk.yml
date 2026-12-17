@@ -1,0 +1,107 @@
+
+name: MC Voice APK Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
+            -name sdkmanager -type f | head -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Extract project ZIP
+        shell: bash
+        run: |
+          mkdir -p extracted
+          ZIP=$(find . -maxdepth 2 -iname "*.zip" | head -n 1)
+
+          if [ -n "$ZIP" ]; then
+            unzip -oq "$ZIP" -d extracted
+          fi
+
+      - name: Locate Gradle project
+        shell: bash
+        run: |
+          ROOT=""
+
+          for DIR in . extracted; do
+            FOUND=$(find "$DIR" -type f \
+              \( -name settings.gradle \
+              -o -name settings.gradle.kts \) \
+              -printf '%h\n' | head -n 1)
+
+            if [ -n "$FOUND" ]; then
+              ROOT="$FOUND"
+              break
+            fi
+          done
+
+          if [ -z "$ROOT" ]; then
+            echo "ERROR: Gradle project not found in ZIP"
+            find extracted -maxdepth 5 -type f
+            exit 1
+          fi
+
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "Found: $ROOT"
+
+      - name: Build APK
+        shell: bash
+        run: |
+          cd "$PROJECT_ROOT"
+
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            VERSION=8.9
+            curl -L \
+              "https://services.gradle.org/distributions/gradle-${VERSION}-bin.zip" \
+              -o /tmp/gradle.zip
+            unzip -q /tmp/gradle.zip -d /tmp
+            /tmp/gradle-${VERSION}/bin/gradle \
+              assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MCVoice-APK
+          path: "**/build/outputs/apk/debug/*.apk"
+          if-no-files-found: error
