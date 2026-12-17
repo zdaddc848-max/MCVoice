@@ -1,0 +1,178 @@
+
+name: MC Voice APK Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK
+        shell: bash
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
+            -name sdkmanager -type f | head -n 1)
+
+          test -n "$SDKMANAGER" || {
+            echo "sdkmanager not found"
+            exit 1
+          }
+
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Extract project ZIP
+        shell: bash
+        run: |
+          mkdir -p extracted
+
+          ZIP=$(find . -maxdepth 2 -iname "*.zip" \
+            -not -path "./.git/*" | head -n 1)
+
+          if [ -z "$ZIP" ]; then
+            echo "Project ZIP not found"
+            exit 1
+          fi
+
+          echo "Using ZIP: $ZIP"
+          unzip -oq "$ZIP" -d extracted
+
+      - name: Locate Gradle project
+        shell: bash
+        run: |
+          ROOT=$(find extracted . -type f \
+            \( -name settings.gradle \
+            -o -name settings.gradle.kts \) \
+            -not -path "./.git/*" \
+            -printf '%h\n' | head -n 1)
+
+          if [ -z "$ROOT" ]; then
+            echo "Gradle project not found"
+            exit 1
+          fi
+
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "Project: $ROOT"
+
+      - name: Fix missing Toast import
+        shell: bash
+        run: |
+          FILE=$(find "$PROJECT_ROOT" -name MainActivity.kt | head -n 1)
+
+          if [ -z "$FILE" ]; then
+            echo "MainActivity.kt not found"
+            exit 1
+          fi
+
+          if ! grep -q '^import android.widget.Toast$' "$FILE"; then
+            sed -i '/^package /a import android.widget.Toast' "$FILE"
+          fi
+
+          echo "Toast import fixed"
+
+      - name: Configure repositories and JVM
+        shell: bash
+        run: |
+          cat > /tmp/mcvoice.init.gradle <<'GRADLE'
+          settingsEvaluated { settings ->
+              settings.dependencyResolutionManagement.repositories {
+                  maven {
+                      name = "DuoSDK"
+                      url = uri("https://pkgs.dev.azure.com/MicrosoftDeviceSDK/DuoSDK-Public/_packaging/Duo-SDK-Feed/maven/v1")
+                      content {
+                          includeGroup("com.microsoft.device.display")
+                      }
+                  }
+              }
+          }
+
+          allprojects {
+              plugins.withId("com.android.application") {
+                  def androidExt = extensions.findByName("android")
+                  if (androidExt != null) {
+                      androidExt.compileOptions {
+                          sourceCompatibility = JavaVersion.VERSION_17
+                          targetCompatibility = JavaVersion.VERSION_17
+                      }
+                  }
+              }
+
+              plugins.withId("com.android.library") {
+                  def androidExt = extensions.findByName("android")
+                  if (androidExt != null) {
+                      androidExt.compileOptions {
+                          sourceCompatibility = JavaVersion.VERSION_17
+                          targetCompatibility = JavaVersion.VERSION_17
+                      }
+                  }
+              }
+
+              afterEvaluate {
+                  tasks.withType(JavaCompile).configureEach {
+                      sourceCompatibility = "17"
+                      targetCompatibility = "17"
+                  }
+
+                  tasks.configureEach { task ->
+                      if (task.class.name.contains("KotlinCompile") &&
+                          task.hasProperty("kotlinOptions")) {
+                          task.kotlinOptions.jvmTarget = "17"
+                      }
+                  }
+              }
+          }
+          GRADLE
+
+      - name: Build APK
+        shell: bash
+        run: |
+          cd "$PROJECT_ROOT"
+
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+
+            ./gradlew assembleDebug \
+              --init-script /tmp/mcvoice.init.gradle \
+              --no-daemon --stacktrace
+          else
+            curl -fL \
+              https://services.gradle.org/distributions/gradle-8.9-bin.zip \
+              -o /tmp/gradle.zip
+
+            unzip -q /tmp/gradle.zip -d /tmp
+
+            /tmp/gradle-8.9/bin/gradle assembleDebug \
+              --init-script /tmp/mcvoice.init.gradle \
+              --no-daemon --stacktrace
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MCVoice-APK
+          path: "**/build/outputs/apk/debug/*.apk"
+          if-no-files-found: error
